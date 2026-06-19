@@ -13,7 +13,7 @@ import time
 
 # 
 UPDATE_EVERY = 512
-N_ENVS = 16
+N_ENVS = 1
 FLATTENED_OBS_DIM = 4
 
 
@@ -291,7 +291,7 @@ class APO:
         # print("rewards device:", rewards.device)
         # print("terminated device:", terminated.device)
         # print("truncated device:", truncated.device)
-
+        print(old_log_probs.shape)
 
         # Compute returns and advantages
         with torch.no_grad():
@@ -325,14 +325,14 @@ class APO:
                 mb_returns = returns[mb_idx].detach()
 
                 mb_advantages = advantages[mb_idx]
-                mb_advantages = (mb_advantages - mb_advantages.mean()) / (mb_advantages.std() + self.norm_eps)
+                mb_advantages = (mb_advantages - mb_advantages.mean()) / (mb_advantages.std().nan_to_num(0.0) + self.norm_eps)
 
                 # APO
                 # print(f"mean_ema_reward.shape: {mean_ema_reward.shape} | othere: {obs_flat.shape}")
                 mb_mean_ema_reward = mean_ema_reward_flat[mb_idx]
                 
                 # end
-
+                
                 # New policy distribution
                 logits = self.policy(mb_obs)
                 dist = torch.distributions.Categorical(logits=logits)

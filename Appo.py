@@ -16,19 +16,6 @@ UPDATE_EVERY = 512
 N_ENVS = 1
 FLATTENED_OBS_DIM = 4
 
-
-
-
-def log_memory(step):
-    process = psutil.Process()
-    mem_mb = process.memory_info().rss / 1024**2
-    gpu_mem = torch.cuda.memory_allocated() / 1024**2
-    str_ = f"Step {step}: CPU RSS = {mem_mb:.1f} MB, GPU allocated = {gpu_mem:.1f} MB"
-    gc.collect()
-    return str_
-def log_to_file(filename, w):
-    with open(filename, '+a') as f:
-        f.write(w+"\n")
 class CappedRolloutBuffer:
     def __init__(self, max_steps: int, num_envs: int, obs_dim: int, device='cpu'):
         self.max_steps = max_steps+1
@@ -165,9 +152,10 @@ class RewardNormalizer:
         return (x - self.mean) / torch.sqrt(self.std.to(x.device))
 class APO:
     def __init__(self, policy: nn.Module, critic: nn.Module,
-                 gamma: float = 0.99, clip_eps: float = 0.2,
+                 gamma: float = 1.0, clip_eps: float = 0.2,
                  lambda_: float = 0.96, norm_eps: float = 1e-8,
-                 entropy_coef: float = 0.01, device=torch.device('cuda'), global_reward_norm: RewardNormalizer = None):
+                 entropy_coef: float = 0.01, nu: float = 0.01,
+                 device=torch.device('cuda'), global_reward_norm: RewardNormalizer = None):
         self.gamma = gamma
         self.clip_eps = clip_eps
         self.lambda_ = lambda_
@@ -189,51 +177,49 @@ class APO:
         self.optimCritic = optim.Adam(critic.parameters(), lr=3e-3)
 
 
-        ## APO 
+        ## APO (Average-Reward Policy Optimization — arXiv:2106.03442)
         self.apo_alfa = 0.001
-        self.apo_beta = torch.tensor(0.01, device=self.device, requires_grad=False)
-        self.apo_beta_lr = 1e-4
+        self.eta_hat = torch.tensor(0.0, device=self.device)
+        self.value_mean_ema = torch.tensor(0.0, device=self.device)
+        # nu: Average Value Constraint coefficient (target correction gain).
+        self.nu = nu
 
 
     def _calculate_returns(self, Rewards_t, mask):
         Returns, mean_ema_reward = self._calculate_reward_attribution(Rewards_t, mask)
         return Returns, mean_ema_reward
     def _calculate_reward_attribution(self, Rewards_t, mask):
-        """
-         Calculate returns rewards attributions (PPO) and (mean reward[t]) (APO)
-        """
         T, N = Rewards_t.shape
         returns = torch.zeros_like(Rewards_t, device=self.device)
-        
-        ## APO addition
-        mi_dash_t = torch.zeros_like(Rewards_t, device=self.device)
-        mi_hat_batch = Rewards_t.mean()
 
-        
-        for t in range(1, T):
-            mi_dash_t[t] = (1-self.apo_alfa)*mi_dash_t[t-1] + self.apo_alfa * mi_hat_batch
-
+        batch_reward_mean = Rewards_t.detach().mean()
+        self.eta_hat = (1.0 - self.apo_alfa) * self.eta_hat \
+            + self.apo_alfa * batch_reward_mean
+        mean_ema_reward = torch.ones_like(Rewards_t) * self.eta_hat
         ## end
+
         prev_return = torch.zeros(N, device=self.device)
         for t in reversed(range(T)):
             prev_return = Rewards_t[t] + self.gamma * prev_return * mask[t]
             returns[t] = prev_return
-        return returns, mi_dash_t
+        return returns, mean_ema_reward
     def calculate_all(self, rewards: torch.Tensor, values: torch.Tensor,
-                      dones: torch.Tensor):
-        rewards = rewards.to(self.device)
-        values = values.to(self.device)
-        dones = dones.to(self.device)
-
+                      dones: torch.Tensor, bootstrap_value: torch.Tensor = None):
         """
         rewards: Tensor [T, N]
         values:  Tensor [T, N]
         dones:   Bool Tensor [T, N]
-        returns, advantages: Tensor [T, N]
+        bootstrap_value: optional (N,) tensor with V(s_T) — the value of the
+                 state ONE STEP PAST the window end.  When given, the last
+                 transition gets the exact target r - eta_hat + V(s_T); when
+                 None, falls back to the self-referential values[-1] (last
+                 residual reduces to r - eta_hat).
+        critic_target, advantages: Tensor [T, N]
         """
+        rewards = rewards.to(self.device)
+        values = values.to(self.device)
+        dones = dones.to(self.device)
         mask = (~dones).float()
-        
-        
 
         # 1) Optionally update & normalize rewards
         if self.normalize_rewards and self.global_reward_norm is not None:
@@ -241,38 +227,60 @@ class APO:
             self.global_reward_norm.update(rewards)
             # apply normalization in-place for return/GAE
             rewards = self.global_reward_norm.normalize(rewards).to(self.device)
-        
-        # Compute returns
+
+        # Compute returns (legacy, gamma applies HERE only)
         T, N = rewards.shape
         returns = torch.zeros_like(rewards, device=self.device)
         returns, mean_ema_reward = self._calculate_returns(rewards, mask)
-        # add to normalization raw rewards.
         if self.global_return_norm and self.normalize_returns:
             self.global_return_norm.update(returns)
-            # if self.skip_norm_updates_iter > self.skip_norm_updates:
-            # print(f"before: {returns[:3]}")
-            returns = self.global_return_norm.normalize(returns)
+            returns = self.global_return_norm.normalize(returns).to(self.device)
             self.skip_norm_updates_iter += 1
-            # print(f"after: {returns[:3]}")
-            # print(f"ret.std: {self.global_return_norm.std:.5f}, mean: {self.global_return_norm.mean}")
-        # print(f"returns: {returns[:3]}")
 
-        # Compute next-values for TD
-        values_next = torch.cat([values[1:], values[-1:].detach()], dim=0)
+        if bootstrap_value is not None:
+            boot = bootstrap_value.to(self.device).detach().reshape(1, -1)
+        else:
+            boot = values[-1:].detach()
+        values_next = torch.cat([values[1:], boot], dim=0)
 
-        # print(f"{values_next.shape}| {mask.shape}")
-        td_error = rewards - mean_ema_reward + values_next * mask - values
+        # APO one-step critic target (paper: V_hat = r - eta_hat + V(s'),
+        # masked at terminal transitions).  eta_hat is subtracted ONCE, from
+        # the reward term — never from the value output itself.
+        td_target = rewards - mean_ema_reward + values_next * mask
+        # Differential TD residual for the actor (gamma = 1 by construction).
+        td_error = td_target - values
 
-        # Compute GAE
+        # Average Value Constraint (paper): V_tilde = V_hat - nu * b, where b
+        # is a persistent running mean of value predictions (EMA across
+        # batches).  Average-reward values are defined only up to an
+        # additive constant; this pins it.  b belongs ONLY in the critic
+        # target — it must not enter the actor's TD residual.
+        batch_value_mean = values.detach().mean()
+        self.value_mean_ema = (1.0 - self.apo_alfa) * self.value_mean_ema \
+            + self.apo_alfa * batch_value_mean
+        critic_target = td_target - self.nu * self.value_mean_ema
+
+        # Average-reward GAE (paper): lambda ALONE — no gamma in this
+        # recursion.  gamma < 1 here would create a discounted hybrid
+        # infinite-horizon policy); gamma only affects the legacy returns
+        # above.
         advantages = torch.zeros_like(td_error, device=self.device)
         prev_adv = torch.zeros(N, device=self.device)
         for t in reversed(range(T)):
-            advantages[t] = td_error[t] + self.gamma * self.lambda_ * prev_adv * mask[t]
+            advantages[t] = td_error[t] + self.lambda_ * prev_adv * mask[t]
             prev_adv = advantages[t]
-        return returns, advantages, mean_ema_reward
-    def learn(self, buffer: CappedRolloutBuffer, epochs: int = 4, batch_size: int = 256):
+        # Do not backpropagate through the critic via the policy loss.
+        advantages = advantages.detach()
+        return critic_target, advantages, mean_ema_reward, td_error
+    def learn(self, buffer: CappedRolloutBuffer, epochs: int = 4, batch_size: int = 256,
+              bootstrap_value: torch.Tensor = None):
         """
         Perform PPO update using data from `buffer`.
+
+        bootstrap_value: optional (N,) tensor with V(s_T) — the value of the
+        state ONE STEP PAST the window end, so the window's last transition
+        gets the exact target r - eta_hat + V(s_T).  When None, calculate_all
+        falls back to the self-referential values[-1].
         """
         # print(f"Learn")
         # Retrieve rollout data
@@ -295,21 +303,23 @@ class APO:
 
         # Compute returns and advantages
         with torch.no_grad():
-            returns, advantages, mean_ema_reward = self.calculate_all(rewards, values, torch.logical_or(terminated, truncated))
+            # value_target = APO one-step constrained critic target
+            # (r - eta_hat + V'*mask - nu*b); bootstrap_value = V(s_T)
+            # completes the window's last transition.
+            value_target, advantages, mean_ema_reward, td_error = self.calculate_all(
+                rewards, values, torch.logical_or(terminated, truncated),
+                bootstrap_value=bootstrap_value)
         # advantages = (advantages - advantages.mean()) / (advantages.std() + self.norm_eps)
-        
 
 
-        returns = returns.view(-1)
         advantages = advantages.view(-1).detach()
-        
+
         # Flatten time and batch dims: [T*N, ...]
         T, N = rewards.shape
         obs_flat = obs.view(T * N, -1)
         actions_flat = actions.view(-1)
         old_log_probs_flat = old_log_probs.view(-1).detach()
         values_flat = values.view(-1)
-        mean_ema_reward_flat = mean_ema_reward.view(-1)
 
         dataset_size = T * N
         for epoch in range(epochs):
@@ -322,16 +332,10 @@ class APO:
                 mb_obs = obs_flat[mb_idx]
                 mb_actions = actions_flat[mb_idx]
                 mb_old_logp = old_log_probs_flat[mb_idx]
-                mb_returns = returns[mb_idx].detach()
+                mb_val_tgt = value_target.view(-1)[mb_idx].detach()
 
                 mb_advantages = advantages[mb_idx]
-                mb_advantages = (mb_advantages - mb_advantages.mean()) / (mb_advantages.std().nan_to_num(0.0) + self.norm_eps)
-
-                # APO
-                # print(f"mean_ema_reward.shape: {mean_ema_reward.shape} | othere: {obs_flat.shape}")
-                mb_mean_ema_reward = mean_ema_reward_flat[mb_idx]
-                
-                # end
+                mb_advantages = (mb_advantages - mb_advantages.mean()) / (mb_advantages.std().nan_to_num_(0.0) + self.norm_eps)
                 
                 # New policy distribution
                 logits = self.policy(mb_obs)
@@ -348,36 +352,21 @@ class APO:
                 # Value loss
                 # print(f"mb_obs_shape: {mb_obs.shape}")
                 mb_values = self.critic(mb_obs).squeeze(-1)
-                # print(f"mb_mean_ema_reward_shape: {mb_mean_ema_reward.shape} ; {mb_values.shape}")
-                # mb_values = self.global_return_norm.normalize(mb_values)
-                
-                # mb_values = self._calculate_returns_normrewards(mb_values, torch.ones(mb_values.shape, device=self.device)).squeeze(-1)
-                # mb_values = mb_values / (mb_values.std() + self.norm_eps)
 
 
-
-                # print(mb_values.shape, mb_mean_ema_reward.shape)
-                constraint_loss = (mb_values - mb_mean_ema_reward).mean()
-                value_loss = nn.functional.mse_loss(mb_values, mb_returns) + self.apo_beta.detach()*(constraint_loss **2)
-    
-                #value_loss = self.global_return_norm.normalize(value_loss - self.global_return_norm.mean)
-                
-                
-                # dbg_v_loss = nn.functional.mse_loss(mb_values, mb_returns, reduction='none')
-
-                # idi = dbg_v_loss.topk(min(3, dbg_v_loss.shape[0])).indices
-                # print(f"----")
-                # for k in idi:
-                #     print(f"Biggest error: {dbg_v_loss[k]:.5f} target: {mb_values[k]:.5f} | pred: {mb_returns[k]:.5f}")
+                # APO critic loss: MSE against the Average-Value-Constrained
+                # one-step target (r - eta_hat + V'*mask - nu*b), built once
+                # per learn batch in calculate_all.  (Replaces the old
+                # discounted-returns MSE + adaptive apo_beta *
+                # (mean(V) - eta)^2 penalty, which conflated eta_hat with the
+                # paper's value-drift constraint b.)
+                value_loss = nn.functional.mse_loss(mb_values, mb_val_tgt)
 
                 # Optimize policy
                 # print(f"policy_loss: {policy_loss:.5f} critic_loss: {value_loss:.5f}")
                 (policy_loss + entropy_loss).backward()
                 value_loss.backward()
-                with torch.no_grad():
-                    self.apo_beta += self.apo_beta_lr*constraint_loss
-                    self.apo_beta = torch.clamp(self.apo_beta,min=np.log(1e-6), max=np.log(10.0))
-                    
+
                 torch.nn.utils.clip_grad_norm_(self.policy.parameters(), max_norm=1.0)
                 torch.nn.utils.clip_grad_norm_(self.critic.parameters(), max_norm=1.0)
                 self.optimPolicy.step()
@@ -396,12 +385,19 @@ class APO:
         normalized_adv = (advantages - advantages.mean()) / (advantages.std() + self.norm_eps)
         min_adv = normalized_adv.min()
         max_adv = normalized_adv.max()
+        # Explained variance of the value fit against the APO one-step
+        # critic target: 1 - Var(target - V) / Var(target)
+        with torch.no_grad():
+            tgt_var = value_target.var().item()
+            v_error_var = (value_target - values).pow(2).mean().item()
+            explained_var = max(-1.0, min(1.0, 1.0 - v_error_var / max(tgt_var, 1e-8)))
         return {
             'policy_loss': policy_loss.item(),
             'value_loss': value_loss.item(),
             'entropy': entropy.item(),
             'advantage_magnitude': (max_adv - min_adv).item(),
-            'adv_mean_abs': advantages.abs().mean().item()
+            'adv_mean_abs': advantages.abs().mean().item(),
+            'value_explained_variance': explained_var
 
         }   
 
@@ -472,7 +468,16 @@ class Trainer:
                 env_total_walltime += time.perf_counter() - t0
                 if t % update_every == 0 and t != 0:
                     t0 = time.perf_counter()
-                    metrics = self.ppo.learn(self.buffer, 4, 512)
+                    # V(s_T): value of the state ONE STEP PAST the window end
+                    # (`obs` here is already the post-step next state), so the
+                    # window's last transition gets the exact one-step target
+                    # r - eta_hat + V(s_T) instead of the self-referential
+                    # fallback.
+                    with torch.no_grad():
+                        bootstrap_value = self.critic.forward(
+                            torch.tensor(obs, device=self.active_device)
+                        ).detach().squeeze(-1)
+                    metrics = self.ppo.learn(self.buffer, 4, 512, bootstrap_value=bootstrap_value)
                     learn_total_walltime += time.perf_counter() - t0
                     self.num_updates+=1
                     bar.set_postfix(
@@ -494,8 +499,6 @@ class Trainer:
                     if self.num_updates % 1000 == 0:
                         torch.cuda.synchronize()
                         torch.cuda.empty_cache()
-                    log_to_file("pc-specs.log",log_memory(self.total_steps))
-
     # Example usage inside learn:
     # buffer = RolloutBuffer(device)
     # for each step: buffer.add(obs, action, logp, value, reward, done)
@@ -519,7 +522,8 @@ policy = SampleNet(4, 2)
 critic = SampleNet(4, 1)
 
 
-envs = gymnasium.make_vec("CartPole-v1", N_ENVS)
-trainer = Trainer(policy, critic, envs)
-trainer.train(10, 2**13, UPDATE_EVERY)
+if __name__ == "__main__":
+    envs = gymnasium.make_vec("CartPole-v1", N_ENVS)
+    trainer = Trainer(policy, critic, envs)
+    trainer.train(10, 2**13, UPDATE_EVERY)
 
